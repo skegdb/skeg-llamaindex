@@ -36,6 +36,7 @@ What this adapter does not do
 - Async I/O. The adapter is synchronous; an async wrapper would need
   an async `RespClient` first.
 """
+
 from __future__ import annotations
 
 import json
@@ -202,22 +203,16 @@ class SkegVectorStore:
         time rather than at the first add().
         """
         if kind not in _ALLOWED_KINDS:
-            raise ValueError(
-                f"kind={kind!r} not in {sorted(_ALLOWED_KINDS)}"
-            )
+            raise ValueError(f"kind={kind!r} not in {sorted(_ALLOWED_KINDS)}")
         if backend not in _ALLOWED_BACKENDS:
-            raise ValueError(
-                f"backend={backend!r} not in {sorted(_ALLOWED_BACKENDS)}"
-            )
+            raise ValueError(f"backend={backend!r} not in {sorted(_ALLOWED_BACKENDS)}")
 
         host, port, index_name = _parse_uri(uri)
         client = RespClient.connect(host, port)
         try:
             if create:
                 try:
-                    client.vindex_create(
-                        index_name, dim, kind=kind, backend=backend
-                    )
+                    client.vindex_create(index_name, dim, kind=kind, backend=backend)
                 except ServerError as e:
                     # The server emits "already exists" (or a close
                     # variant) when the VINDEX is present. Anything
@@ -303,9 +298,7 @@ class SkegVectorStore:
             # separately in the same blob.
             text = node.get_content(metadata_mode=MetadataMode.NONE)
             blob = _serialize_blob(text, dict(node.metadata or {}))
-            self.client.set(
-                _nid_key(vec_id), node.node_id.encode("utf-8")
-            )
+            self.client.set(_nid_key(vec_id), node.node_id.encode("utf-8"))
             self.client.set(_meta_key(node.node_id), blob)
             stored.append(node.node_id)
         return stored
@@ -341,9 +334,7 @@ class SkegVectorStore:
             out.append(TextNode(id_=nid, text=text, metadata=meta))
         return out
 
-    def query(
-        self, query: "VectorStoreQuery", **_: Any
-    ) -> "VectorStoreQueryResult":
+    def query(self, query: "VectorStoreQuery", **_: Any) -> "VectorStoreQueryResult":
         """Run a top-k similarity query and return ids, similarities,
         and rehydrated `TextNode` objects."""
         from llama_index.core.schema import TextNode
@@ -358,9 +349,7 @@ class SkegVectorStore:
             )
 
         k = query.similarity_top_k or 10
-        hits = self.client.vsearch(
-            self.index_name, list(query.query_embedding), k=k
-        )
+        hits = self.client.vsearch(self.index_name, list(query.query_embedding), k=k)
         if not hits:
             return VectorStoreQueryResult(ids=[], similarities=[], nodes=[])
 

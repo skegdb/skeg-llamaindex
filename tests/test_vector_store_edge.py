@@ -5,6 +5,7 @@ These tests focus on the contract LlamaIndex relies on (ordered ids,
 stable similarities, idempotent delete) without re-testing the wire
 roundtrip - that's covered by skeg-py.
 """
+
 from __future__ import annotations
 
 import random
@@ -29,8 +30,7 @@ def _vec(dim: int, seed: int) -> list[float]:
 
 
 @pytest.fixture
-def store(resp_server: dict, request: pytest.FixtureRequest
-          ) -> SkegVectorStore:
+def store(resp_server: dict, request: pytest.FixtureRequest) -> SkegVectorStore:
     # Per-test VINDEX name keeps tests independent: a leak from one test
     # never colours the next test's recall numbers or query results.
     index = f"edge-{request.node.name}"
@@ -47,15 +47,14 @@ def store(resp_server: dict, request: pytest.FixtureRequest
 # ── ordering + scoring ───────────────────────────────────────────────
 
 
-def test_query_returns_results_in_descending_score(store: SkegVectorStore
-                                                    ) -> None:
+def test_query_returns_results_in_descending_score(store: SkegVectorStore) -> None:
     nodes = [
-        TextNode(text=f"text-{i}", embedding=_vec(8, seed=i + 200))
-        for i in range(10)
+        TextNode(text=f"text-{i}", embedding=_vec(8, seed=i + 200)) for i in range(10)
     ]
     store.add(nodes)
     q = VectorStoreQuery(
-        query_embedding=_vec(8, seed=999), similarity_top_k=5,
+        query_embedding=_vec(8, seed=999),
+        similarity_top_k=5,
     )
     result = store.query(q)
     sims = result.similarities or []
@@ -67,22 +66,20 @@ def test_query_returns_results_in_descending_score(store: SkegVectorStore
 
 def test_query_top_k_is_capped_at_corpus_size(store: SkegVectorStore) -> None:
     # 3 nodes, ask for top-10: expect 3 results, not an error.
-    nodes = [
-        TextNode(text=f"t{i}", embedding=_vec(8, seed=i + 300))
-        for i in range(3)
-    ]
+    nodes = [TextNode(text=f"t{i}", embedding=_vec(8, seed=i + 300)) for i in range(3)]
     store.add(nodes)
     q = VectorStoreQuery(
-        query_embedding=_vec(8, seed=42), similarity_top_k=10,
+        query_embedding=_vec(8, seed=42),
+        similarity_top_k=10,
     )
     result = store.query(q)
     assert len(result.ids) == 3
 
 
-def test_query_against_empty_index_returns_empty_result(store: SkegVectorStore
-                                                        ) -> None:
+def test_query_against_empty_index_returns_empty_result(store: SkegVectorStore) -> None:
     q = VectorStoreQuery(
-        query_embedding=_vec(8, seed=1), similarity_top_k=5,
+        query_embedding=_vec(8, seed=1),
+        similarity_top_k=5,
     )
     result = store.query(q)
     assert result.ids == []
@@ -119,8 +116,9 @@ def test_query_rejects_dim_mismatch(store: SkegVectorStore) -> None:
 def test_add_64_nodes_in_one_call(store: SkegVectorStore) -> None:
     # Verifies the per-node loop doesn't accumulate state issues.
     nodes = [
-        TextNode(text=f"batch-{i}", embedding=_vec(8, seed=i + 500),
-                 metadata={"idx": i})
+        TextNode(
+            text=f"batch-{i}", embedding=_vec(8, seed=i + 500), metadata={"idx": i}
+        )
         for i in range(64)
     ]
     stored = store.add(nodes)
@@ -134,17 +132,14 @@ def test_add_64_nodes_in_one_call(store: SkegVectorStore) -> None:
         assert meta.get("idx") == n.metadata["idx"]
 
 
-def test_add_then_query_finds_correct_node_among_many(store: SkegVectorStore
-                                                       ) -> None:
-    nodes = [
-        TextNode(text=f"n{i}", embedding=_vec(8, seed=i + 700))
-        for i in range(30)
-    ]
+def test_add_then_query_finds_correct_node_among_many(store: SkegVectorStore) -> None:
+    nodes = [TextNode(text=f"n{i}", embedding=_vec(8, seed=i + 700)) for i in range(30)]
     store.add(nodes)
     # Query with node 17's exact embedding; node 17 must be the top hit.
     target = nodes[17]
     q = VectorStoreQuery(
-        query_embedding=target.embedding, similarity_top_k=1,
+        query_embedding=target.embedding,
+        similarity_top_k=1,
     )
     result = store.query(q)
     assert result.ids[0] == target.node_id
@@ -156,7 +151,8 @@ def test_add_then_query_finds_correct_node_among_many(store: SkegVectorStore
 
 def test_metadata_with_string_values_roundtrips(store: SkegVectorStore) -> None:
     n = TextNode(
-        text="hello", embedding=_vec(8, seed=10),
+        text="hello",
+        embedding=_vec(8, seed=10),
         metadata={"source": "wiki", "lang": "it"},
     )
     store.add([n])
@@ -168,7 +164,8 @@ def test_metadata_with_string_values_roundtrips(store: SkegVectorStore) -> None:
 
 def test_metadata_with_nested_dict_roundtrips(store: SkegVectorStore) -> None:
     n = TextNode(
-        text="nested", embedding=_vec(8, seed=11),
+        text="nested",
+        embedding=_vec(8, seed=11),
         metadata={"location": {"city": "Rome", "country": "IT"}, "year": 2026},
     )
     store.add([n])
@@ -188,10 +185,10 @@ def test_empty_metadata_is_allowed(store: SkegVectorStore) -> None:
     assert meta == {}
 
 
-def test_unicode_text_and_metadata_survive_roundtrip(store: SkegVectorStore
-                                                     ) -> None:
+def test_unicode_text_and_metadata_survive_roundtrip(store: SkegVectorStore) -> None:
     n = TextNode(
-        text="caffè italiano ☕", embedding=_vec(8, seed=13),
+        text="caffè italiano ☕",
+        embedding=_vec(8, seed=13),
         metadata={"città": "Roma"},
     )
     store.add([n])
@@ -218,13 +215,11 @@ def test_delete_missing_is_noop(store: SkegVectorStore) -> None:
 
 
 def test_delete_then_readd_is_visible(store: SkegVectorStore) -> None:
-    n = TextNode(text="reborn", embedding=_vec(8, seed=22),
-                  metadata={"v": 1})
+    n = TextNode(text="reborn", embedding=_vec(8, seed=22), metadata={"v": 1})
     store.add([n])
     store.delete(n.node_id)
     # Re-add the same node with new metadata.
-    n2 = TextNode(text="reborn", embedding=_vec(8, seed=22),
-                   metadata={"v": 2})
+    n2 = TextNode(text="reborn", embedding=_vec(8, seed=22), metadata={"v": 2})
     n2.node_id = n.node_id  # keep the same id deliberately
     store.add([n2])
     out = store.lookup_text(n.node_id)
@@ -234,10 +229,7 @@ def test_delete_then_readd_is_visible(store: SkegVectorStore) -> None:
 
 
 def test_delete_one_does_not_affect_neighbours(store: SkegVectorStore) -> None:
-    nodes = [
-        TextNode(text=f"n{i}", embedding=_vec(8, seed=i + 800))
-        for i in range(5)
-    ]
+    nodes = [TextNode(text=f"n{i}", embedding=_vec(8, seed=i + 800)) for i in range(5)]
     store.add(nodes)
     store.delete(nodes[2].node_id)
     for i, n in enumerate(nodes):
@@ -259,7 +251,9 @@ def test_from_uri_parses_default_port(resp_server: dict) -> None:
     port = resp_server["port"]
     s = SkegVectorStore.from_uri(
         f"skeg://{host}:{port}/parsing-probe",
-        dim=8, kind="f32", backend="flat",
+        dim=8,
+        kind="f32",
+        backend="flat",
     )
     assert s.index_name == "parsing-probe"
     s.client.close()
@@ -307,10 +301,7 @@ def test_query_populates_nodes_with_text_and_metadata(store: SkegVectorStore) ->
 def test_get_nodes_returns_text_in_input_order(store: SkegVectorStore) -> None:
     from llama_index.core.schema import TextNode
 
-    nodes = [
-        TextNode(text=f"t-{i}", embedding=_vec(8, seed=i + 300))
-        for i in range(4)
-    ]
+    nodes = [TextNode(text=f"t-{i}", embedding=_vec(8, seed=i + 300)) for i in range(4)]
     store.add(nodes)
     ids_in_order = [nodes[2].node_id, nodes[0].node_id, "missing", nodes[3].node_id]
     got = store.get_nodes(ids_in_order)
@@ -334,7 +325,8 @@ def test_close_closes_owned_client_only(resp_server: dict) -> None:
     # from_uri owns the client.
     host, port = resp_server["host"], resp_server["port"]
     s = SkegVectorStore.from_uri(
-        f"skeg://{host}:{port}/notes-close-1", dim=8,
+        f"skeg://{host}:{port}/notes-close-1",
+        dim=8,
     )
     s.close()
     assert not s._owns_client  # idempotent flag flipped
@@ -353,7 +345,8 @@ def test_close_closes_owned_client_only(resp_server: dict) -> None:
 def test_context_manager_closes_on_exit(resp_server: dict) -> None:
     host, port = resp_server["host"], resp_server["port"]
     with SkegVectorStore.from_uri(
-        f"skeg://{host}:{port}/notes-ctx", dim=8,
+        f"skeg://{host}:{port}/notes-ctx",
+        dim=8,
     ) as s:
         assert s._owns_client
     assert not s._owns_client

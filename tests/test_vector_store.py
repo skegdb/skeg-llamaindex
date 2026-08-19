@@ -4,12 +4,14 @@ The tests need llama-index-core installed; if it is not, the file
 skips automatically. We don't list llama-index-core in install_requires
 of the adapter so users can still install the module for type checking.
 """
+
 from __future__ import annotations
 
 import contextlib
 import random
 
 import pytest
+from skeg.errors import ServerError
 
 llama_index = pytest.importorskip("llama_index.core")
 
@@ -18,8 +20,6 @@ llama_index = pytest.importorskip("llama_index.core")
 # canonical pytest pattern.
 from llama_index.core.schema import TextNode  # noqa: E402
 from llama_index.core.vector_stores.types import VectorStoreQuery  # noqa: E402
-from skeg.errors import ServerError
-
 from skeg_llamaindex import SkegVectorStore  # noqa: E402
 
 
@@ -31,8 +31,7 @@ def _vec(dim: int, seed: int) -> list[float]:
 
 
 @pytest.fixture
-def store(resp_server: dict, request: pytest.FixtureRequest
-          ) -> SkegVectorStore:
+def store(resp_server: dict, request: pytest.FixtureRequest) -> SkegVectorStore:
     # Per-test VINDEX name avoids cross-test interference.
     index = f"notes-{request.node.name}"
     uri = f"skeg://{resp_server['host']}:{resp_server['port']}/{index}"
@@ -55,7 +54,8 @@ def test_add_then_query_finds_node(store: SkegVectorStore) -> None:
 
     # Query with the embedding of node 0; node 0 must be the top hit.
     q = VectorStoreQuery(
-        query_embedding=nodes[0].embedding, similarity_top_k=3,
+        query_embedding=nodes[0].embedding,
+        similarity_top_k=3,
     )
     result = store.query(q)
     assert nodes[0].node_id in result.ids
@@ -70,7 +70,8 @@ def test_add_rejects_dim_mismatch(store: SkegVectorStore) -> None:
 
 def test_lookup_text_returns_text_and_metadata(store: SkegVectorStore) -> None:
     n = TextNode(
-        text="hello world", embedding=_vec(8, seed=42),
+        text="hello world",
+        embedding=_vec(8, seed=42),
         metadata={"source": "test"},
     )
     store.add([n])

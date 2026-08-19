@@ -3,6 +3,7 @@
 The store speaks RESP3, so the fixture spawns `skeg-resp3`. Point
 SKEG_RESP3_BIN at it; without that the tests skip.
 """
+
 from __future__ import annotations
 
 import os
@@ -47,7 +48,8 @@ def resp_server() -> dict:
     port = _free_port()
     proc = subprocess.Popen(
         [skeg, "--data-dir", str(data_dir), "--addr", f"127.0.0.1:{port}"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     if not _wait_tcp(port):
         proc.terminate()
@@ -59,4 +61,5 @@ def resp_server() -> dict:
     except subprocess.TimeoutExpired:
         proc.kill()
     import shutil
+
     shutil.rmtree(data_dir, ignore_errors=True)

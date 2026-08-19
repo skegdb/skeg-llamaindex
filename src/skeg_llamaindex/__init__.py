@@ -18,6 +18,7 @@ Quick start:
 
 Requires `llama-index-core >= 0.10`.
 """
+
 from __future__ import annotations
 
 from .vector_store import SkegVectorStore

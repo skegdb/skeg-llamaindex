@@ -42,6 +42,11 @@ test = [
     "pytest>=7.0",
     "pytest-timeout>=2.0",
     "numpy>=1.24",
+    # The pre-push gate runs `ruff format --check` and `ruff check`, so the
+    # version has to be pinned: ruff adds rules between minors, and an
+    # unpinned gate passes or fails depending on what each developer happens
+    # to have installed.
+    "ruff>=0.11,<0.12",
 ]
 
 [project.urls]
