@@ -29,12 +29,12 @@ def _vec(dim: int, seed: int) -> list[float]:
 
 
 @pytest.fixture
-def store(binary_server: dict, request: pytest.FixtureRequest
+def store(resp_server: dict, request: pytest.FixtureRequest
           ) -> SkegVectorStore:
     # Per-test VINDEX name keeps tests independent: a leak from one test
     # never colours the next test's recall numbers or query results.
     index = f"edge-{request.node.name}"
-    uri = f"skeg://{binary_server['host']}:{binary_server['port']}/{index}"
+    uri = f"skeg://{resp_server['host']}:{resp_server['port']}/{index}"
     s = SkegVectorStore.from_uri(uri, dim=8, kind="f32", backend="flat")
     yield s
     try:
@@ -251,12 +251,12 @@ def test_delete_one_does_not_affect_neighbours(store: SkegVectorStore) -> None:
 # ── URI parsing ─────────────────────────────────────────────────────
 
 
-def test_from_uri_parses_default_port(binary_server: dict) -> None:
+def test_from_uri_parses_default_port(resp_server: dict) -> None:
     # We deliberately use a custom non-default port to make sure the
     # parser respects an explicit port. (Connection won't be made yet
     # because we want to assert on parsing only.)
-    host = binary_server["host"]
-    port = binary_server["port"]
+    host = resp_server["host"]
+    port = resp_server["port"]
     s = SkegVectorStore.from_uri(
         f"skeg://{host}:{port}/parsing-probe",
         dim=8, kind="f32", backend="flat",
@@ -265,9 +265,9 @@ def test_from_uri_parses_default_port(binary_server: dict) -> None:
     s.client.close()
 
 
-def test_from_uri_rejects_missing_index_name(binary_server: dict) -> None:
-    host = binary_server["host"]
-    port = binary_server["port"]
+def test_from_uri_rejects_missing_index_name(resp_server: dict) -> None:
+    host = resp_server["host"]
+    port = resp_server["port"]
     with pytest.raises(ValueError, match="index name"):
         SkegVectorStore.from_uri(f"skeg://{host}:{port}/", dim=8)
 
@@ -325,14 +325,14 @@ def test_get_nodes_empty_input_returns_empty_list(store: SkegVectorStore) -> Non
     assert store.get_nodes([]) == []
 
 
-def test_close_closes_owned_client_only(binary_server: dict) -> None:
+def test_close_closes_owned_client_only(resp_server: dict) -> None:
     """A store from `from_uri` owns its client; `close()` closes it.
     A store constructed with an external client must NOT close it on
     behalf of the caller."""
-    from skeg import BinaryClient
+    from skeg import RespClient
 
     # from_uri owns the client.
-    host, port = binary_server["host"], binary_server["port"]
+    host, port = resp_server["host"], resp_server["port"]
     s = SkegVectorStore.from_uri(
         f"skeg://{host}:{port}/notes-close-1", dim=8,
     )
@@ -340,7 +340,7 @@ def test_close_closes_owned_client_only(binary_server: dict) -> None:
     assert not s._owns_client  # idempotent flag flipped
 
     # Externally provided client is NOT owned and must survive close().
-    client = BinaryClient.connect(host, port)
+    client = RespClient.connect(host, port)
     try:
         s2 = SkegVectorStore(client=client, index_name="notes-close-2", dim=8)
         s2.close()
@@ -350,8 +350,8 @@ def test_close_closes_owned_client_only(binary_server: dict) -> None:
         client.close()
 
 
-def test_context_manager_closes_on_exit(binary_server: dict) -> None:
-    host, port = binary_server["host"], binary_server["port"]
+def test_context_manager_closes_on_exit(resp_server: dict) -> None:
+    host, port = resp_server["host"], resp_server["port"]
     with SkegVectorStore.from_uri(
         f"skeg://{host}:{port}/notes-ctx", dim=8,
     ) as s:
@@ -359,27 +359,27 @@ def test_context_manager_closes_on_exit(binary_server: dict) -> None:
     assert not s._owns_client
 
 
-def test_from_uri_rejects_bad_kind(binary_server: dict) -> None:
-    host, port = binary_server["host"], binary_server["port"]
+def test_from_uri_rejects_bad_kind(resp_server: dict) -> None:
+    host, port = resp_server["host"], resp_server["port"]
     with pytest.raises(ValueError, match="kind="):
         SkegVectorStore.from_uri(
             f"skeg://{host}:{port}/notes-bad-kind", dim=8, kind="weird"
         )
 
 
-def test_from_uri_rejects_bad_backend(binary_server: dict) -> None:
-    host, port = binary_server["host"], binary_server["port"]
+def test_from_uri_rejects_bad_backend(resp_server: dict) -> None:
+    host, port = resp_server["host"], resp_server["port"]
     with pytest.raises(ValueError, match="backend="):
         SkegVectorStore.from_uri(
             f"skeg://{host}:{port}/notes-bad-backend", dim=8, backend="weird"
         )
 
 
-def test_construct_rejects_zero_or_negative_dim(binary_server: dict) -> None:
-    from skeg import BinaryClient
+def test_construct_rejects_zero_or_negative_dim(resp_server: dict) -> None:
+    from skeg import RespClient
 
-    host, port = binary_server["host"], binary_server["port"]
-    c = BinaryClient.connect(host, port)
+    host, port = resp_server["host"], resp_server["port"]
+    c = RespClient.connect(host, port)
     try:
         with pytest.raises(ValueError, match="dim"):
             SkegVectorStore(client=c, index_name="x", dim=0)
@@ -389,11 +389,11 @@ def test_construct_rejects_zero_or_negative_dim(binary_server: dict) -> None:
         c.close()
 
 
-def test_construct_rejects_empty_index_name(binary_server: dict) -> None:
-    from skeg import BinaryClient
+def test_construct_rejects_empty_index_name(resp_server: dict) -> None:
+    from skeg import RespClient
 
-    host, port = binary_server["host"], binary_server["port"]
-    c = BinaryClient.connect(host, port)
+    host, port = resp_server["host"], resp_server["port"]
+    c = RespClient.connect(host, port)
     try:
         with pytest.raises(ValueError, match="index_name"):
             SkegVectorStore(client=c, index_name="", dim=8)

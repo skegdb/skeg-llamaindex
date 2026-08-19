@@ -6,6 +6,7 @@ of the adapter so users can still install the module for type checking.
 """
 from __future__ import annotations
 
+import contextlib
 import random
 
 import pytest
@@ -17,6 +18,7 @@ llama_index = pytest.importorskip("llama_index.core")
 # canonical pytest pattern.
 from llama_index.core.schema import TextNode  # noqa: E402
 from llama_index.core.vector_stores.types import VectorStoreQuery  # noqa: E402
+from skeg.errors import ServerError
 
 from skeg_llamaindex import SkegVectorStore  # noqa: E402
 
@@ -29,11 +31,11 @@ def _vec(dim: int, seed: int) -> list[float]:
 
 
 @pytest.fixture
-def store(binary_server: dict, request: pytest.FixtureRequest
+def store(resp_server: dict, request: pytest.FixtureRequest
           ) -> SkegVectorStore:
     # Per-test VINDEX name avoids cross-test interference.
     index = f"notes-{request.node.name}"
-    uri = f"skeg://{binary_server['host']}:{binary_server['port']}/{index}"
+    uri = f"skeg://{resp_server['host']}:{resp_server['port']}/{index}"
     store = SkegVectorStore.from_uri(uri, dim=8, kind="f32", backend="flat")
     yield store
     try:
@@ -89,3 +91,46 @@ def test_delete_removes_node(store: SkegVectorStore) -> None:
     q = VectorStoreQuery(query_embedding=n.embedding, similarity_top_k=1)
     result = store.query(q)
     assert n.node_id not in result.ids
+
+
+@pytest.mark.parametrize("kind", ["tq1", "tq2", "tq4"])
+def test_turboquant_tiers_round_trip(resp_server: dict, kind: str) -> None:
+    """The TurboQuant tiers are the reason the store speaks RESP3.
+
+    They are unreachable over native v1 - kind byte 3 means PQ there - so a
+    store pinned to the binary protocol could never offer them.
+    """
+    index = f"notes-tq-{kind}"
+    uri = f"skeg://{resp_server['host']}:{resp_server['port']}/{index}"
+    store = SkegVectorStore.from_uri(uri, dim=8, kind=kind, backend="disk")
+    try:
+        nodes = [
+            TextNode(text=f"text-{i}", embedding=_vec(8, seed=i + 700))
+            for i in range(5)
+        ]
+        store.add(nodes)
+        result = store.query(
+            VectorStoreQuery(query_embedding=nodes[0].embedding, similarity_top_k=3)
+        )
+        assert result.ids, f"{kind}: query returned nothing"
+        assert nodes[0].node_id in result.ids, f"{kind}: exact match not in top-3"
+    finally:
+        # The index is gone if creation failed; that is not a test failure.
+        with contextlib.suppress(ServerError):
+            store.client.vindex_drop(index)
+        store.client.close()
+
+
+def test_default_kind_is_tq2(resp_server: dict) -> None:
+    """Omitting `kind` takes the server's default tier rather than int8."""
+    index = "notes-default-kind"
+    uri = f"skeg://{resp_server['host']}:{resp_server['port']}/{index}"
+    store = SkegVectorStore.from_uri(uri, dim=8, backend="flat")
+    try:
+        row = next(r for r in store.client.vindex_list() if r["name"] == index)
+        assert row["kind"] == "tq2"
+    finally:
+        # The index is gone if creation failed; that is not a test failure.
+        with contextlib.suppress(ServerError):
+            store.client.vindex_drop(index)
+        store.client.close()

@@ -10,8 +10,8 @@ Quick start:
     from llama_index.core import VectorStoreIndex, StorageContext
 
     store = SkegVectorStore.from_uri(
-        "skeg://127.0.0.1:7379/notes",
-        dim=1024, kind="int8",
+        "skeg://127.0.0.1:6379/notes",
+        dim=1024, kind="tq2",
     )
     storage_ctx = StorageContext.from_defaults(vector_store=store)
     index = VectorStoreIndex.from_documents(docs, storage_context=storage_ctx)

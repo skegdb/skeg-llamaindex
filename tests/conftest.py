@@ -1,4 +1,8 @@
-"""Same server-spawning fixture as the skeg-py tests."""
+"""Server-spawning fixture, matching the skeg-py tests.
+
+The store speaks RESP3, so the fixture spawns `skeg-resp3`. Point
+SKEG_RESP3_BIN at it; without that the tests skip.
+"""
 from __future__ import annotations
 
 import os
@@ -11,9 +15,6 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parent
-REPO_ROOT = HERE.parent.parent.parent
-TARGET = REPO_ROOT / "target" / "release"
-DEFAULT_SKEG = TARGET / "skeg"
 
 
 def _free_port() -> int:
@@ -34,10 +35,14 @@ def _wait_tcp(port: int, timeout: float = 30) -> bool:
 
 
 @pytest.fixture(scope="session")
-def binary_server() -> dict:
-    skeg = os.environ.get("SKEG_BIN") or str(DEFAULT_SKEG)
-    if not Path(skeg).exists():
-        pytest.skip(f"skeg binary not found at {skeg}")
+def resp_server() -> dict:
+    """A live skeg-resp3, the protocol the store speaks."""
+    skeg = os.environ.get("SKEG_RESP3_BIN")
+    if not skeg or not Path(skeg).exists():
+        pytest.skip(
+            "set SKEG_RESP3_BIN to a skeg-resp3 binary "
+            "(cargo build --release --bin skeg-resp3, in a skeg checkout)"
+        )
     data_dir = Path(tempfile.mkdtemp(prefix="skeg-llamaindex-"))
     port = _free_port()
     proc = subprocess.Popen(
@@ -46,7 +51,7 @@ def binary_server() -> dict:
     )
     if not _wait_tcp(port):
         proc.terminate()
-        pytest.fail("skeg-server did not start")
+        pytest.fail("skeg-resp3 did not start")
     yield {"host": "127.0.0.1", "port": port, "data_dir": data_dir}
     proc.terminate()
     try:

@@ -19,7 +19,7 @@ Operational notes
 - One adapter instance corresponds to one VINDEX. Hosting multiple
   VINDEX in the same server is fine; instantiate the adapter once per
   index.
-- The underlying `BinaryClient` is single-connection and not
+- The underlying `RespClient` is single-connection and not
   thread-safe. Do not share one `SkegVectorStore` across threads or
   asyncio tasks; build one per worker.
 - `add()` is not atomic: each node issues `vset` then two `set` calls.
@@ -34,7 +34,7 @@ What this adapter does not do
   ignored; LlamaIndex post-filters the returned nodes itself.
 - Sparse/hybrid search. skeg's index surface is dense-only.
 - Async I/O. The adapter is synchronous; an async wrapper would need
-  an async `BinaryClient` first.
+  an async `RespClient` first.
 """
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ from urllib.parse import urlparse
 
 import xxhash
 
-from skeg import BinaryClient
+from skeg import RespClient
 from skeg.errors import ServerError
 
 if TYPE_CHECKING:
@@ -65,7 +65,10 @@ META_PREFIX = b"meta:"  # `meta:<node_id utf-8>` -> length-prefixed text+metadat
 
 # Whitelisted VINDEX configuration values. The server validates these
 # too; checking client-side gives a faster, clearer error.
-_ALLOWED_KINDS = frozenset({"f32", "int8", "binary"})
+_ALLOWED_KINDS = frozenset({"f32", "int8", "binary", "tq1", "tq2", "tq4"})
+#: Taken when the caller does not name a kind. Matches the server's own
+#: default: recall close to f32 at a fraction of the RAM.
+DEFAULT_KIND = "tq2"
 _ALLOWED_BACKENDS = frozenset({"flat", "disk", "disk_vamana"})
 
 
@@ -124,7 +127,7 @@ def _parse_uri(uri: str) -> tuple[str, int, str]:
     if p.scheme != "skeg":
         raise ValueError(f"unsupported URI scheme {p.scheme!r}; want 'skeg'")
     host = p.hostname or "127.0.0.1"
-    port = p.port or 7379
+    port = p.port or 6379
     name = p.path.lstrip("/")
     if not name:
         raise ValueError(f"missing index name in {uri!r}")
@@ -136,12 +139,12 @@ class SkegVectorStore:
     """LlamaIndex `VectorStore` backed by one skeg VINDEX.
 
     Construct via :meth:`from_uri` for the common case, or pass an
-    existing :class:`skeg.BinaryClient` directly when the caller already
+    existing :class:`skeg.RespClient` directly when the caller already
     manages connection lifetime (tests, custom retry layers).
 
     Attributes
     ----------
-    client : BinaryClient
+    client : RespClient
         Connected client. Owned by the store iff :meth:`from_uri` made
         it; in that case :meth:`close` will close it. When passed in
         explicitly the caller owns its lifetime.
@@ -158,7 +161,7 @@ class SkegVectorStore:
         does not embed text itself).
     """
 
-    client: BinaryClient
+    client: RespClient
     index_name: str
     dim: int
 
@@ -181,11 +184,16 @@ class SkegVectorStore:
         uri: str,
         *,
         dim: int,
-        kind: str = "int8",
+        kind: str = DEFAULT_KIND,
         backend: str = "flat",
         create: bool = True,
     ) -> "SkegVectorStore":
         """Open a `skeg://host:port/index_name` URI and return a store.
+
+        `kind` is the quantisation tier: f32 | int8 | binary | tq1 | tq2 |
+        tq4, defaulting to tq2. The TurboQuant tiers are why this adapter
+        speaks RESP3 - native protocol v1 cannot name them, because its
+        kind byte 3 means PQ.
 
         If `create=True` (the default) the adapter calls
         `VINDEX.CREATE` and treats an "already exists" error from the
@@ -203,7 +211,7 @@ class SkegVectorStore:
             )
 
         host, port, index_name = _parse_uri(uri)
-        client = BinaryClient.connect(host, port)
+        client = RespClient.connect(host, port)
         try:
             if create:
                 try:
@@ -233,7 +241,7 @@ class SkegVectorStore:
         """Close the underlying TCP connection if the store owns it.
 
         A store constructed by :meth:`from_uri` owns its client; one
-        constructed directly with an external `BinaryClient` does not,
+        constructed directly with an external `RespClient` does not,
         and `close()` is a no-op in that case so the caller's lifetime
         management is respected.
         """
@@ -255,8 +263,8 @@ class SkegVectorStore:
     # ── LlamaIndex BasePydanticVectorStore protocol ─────────────────
 
     @property
-    def client_handle(self) -> BinaryClient:
-        """Underlying `BinaryClient`. Provided for diagnostic access;
+    def client_handle(self) -> RespClient:
+        """Underlying `RespClient`. Provided for diagnostic access;
         treat as read-only and do not share across threads."""
         return self.client
 
