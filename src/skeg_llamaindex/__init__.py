@@ -23,4 +23,4 @@ from __future__ import annotations
 from .vector_store import SkegVectorStore
 
 __all__ = ["SkegVectorStore"]
-__version__ = "0.1.1"
+__version__ = "0.2.0"
