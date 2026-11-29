@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import random
+import struct
 
 import pytest
 from skeg.errors import ServerError
@@ -20,7 +21,17 @@ llama_index = pytest.importorskip("llama_index.core")
 # canonical pytest pattern.
 from llama_index.core.schema import TextNode  # noqa: E402
 from llama_index.core.vector_stores.types import VectorStoreQuery  # noqa: E402
+from llama_index.core.vector_stores.types import (  # noqa: E402
+    FilterCondition,
+    FilterOperator,
+    MetadataFilter,
+    MetadataFilters,
+)
 from skeg_llamaindex import SkegVectorStore  # noqa: E402
+from skeg_llamaindex.vector_store import (  # noqa: E402
+    _node_id_to_vec_id,
+    _serialize_blob,
+)
 
 
 def _vec(dim: int, seed: int) -> list[float]:
@@ -60,6 +71,143 @@ def test_add_then_query_finds_node(store: SkegVectorStore) -> None:
     result = store.query(q)
     assert nodes[0].node_id in result.ids
     assert result.ids[0] == nodes[0].node_id  # closest first
+
+
+def test_default_creates_a_durable_index(resp_server: dict) -> None:
+    addr = f"skeg://{resp_server['host']}:{resp_server['port']}"
+    with SkegVectorStore.from_uri(addr + "/llama-default-disk", dim=8) as store:
+        entry = next(
+            row for row in store.client.vindex_list() if row["name"] == store.index_name
+        )
+        assert entry["backend"] == "disk"
+
+
+def test_reused_node_id_stays_local_to_its_index(resp_server: dict) -> None:
+    addr = f"skeg://{resp_server['host']}:{resp_server['port']}"
+    vector = _vec(8, seed=300)
+    with (
+        SkegVectorStore.from_uri(addr + "/llama-first", dim=8, backend="disk") as first,
+        SkegVectorStore.from_uri(
+            addr + "/llama-second", dim=8, backend="disk"
+        ) as second,
+    ):
+        first.add([TextNode(id_="shared", text="first", embedding=vector)])
+        second.add([TextNode(id_="shared", text="second", embedding=vector)])
+        query = VectorStoreQuery(query_embedding=vector, similarity_top_k=1)
+        assert first.query(query).nodes[0].text == "first"
+        assert second.get_nodes(["shared"])[0].text == "second"
+        second.delete("shared")
+        assert first.lookup_text("shared") == ("first", {})
+        assert second.lookup_text("shared") is None
+
+
+def test_legacy_records_require_a_read_only_opt_in(resp_server: dict) -> None:
+    uri = f"skeg://{resp_server['host']}:{resp_server['port']}/llama-legacy"
+    vector = _vec(8, seed=84)
+    node = TextNode(id_="old", text="legacy text", embedding=vector)
+    query = VectorStoreQuery(query_embedding=vector, similarity_top_k=1)
+    with SkegVectorStore.from_uri(uri, dim=8, backend="disk") as store:
+        vec_id = _node_id_to_vec_id(node.node_id)
+        store.client.vset(store.index_name, vec_id, vector)
+        store.client.set(b"nid:" + struct.pack("<Q", vec_id), b"old")
+        store.client.set(b"meta:old", _serialize_blob(node.text, {}))
+        assert store.query(query).ids == []
+    with SkegVectorStore.from_uri(uri, dim=8, create=False, legacy_keys=True) as store:
+        assert store.query(query).nodes[0].text == "legacy text"
+        with pytest.raises(ValueError, match="read-only"):
+            store.delete(node.node_id)
+
+
+def test_filter_selects_eligible_nodes_before_top_k(resp_server: dict) -> None:
+    addr = f"skeg://{resp_server['host']}:{resp_server['port']}"
+    vector = [1.0, 0.0] + [0.0] * 6
+    other = [0.0, 1.0] + [0.0] * 6
+    with SkegVectorStore.from_uri(
+        addr + "/llama-filter", dim=8, backend="disk"
+    ) as store:
+        store.add(
+            [
+                TextNode(
+                    id_="closest",
+                    text="closest",
+                    embedding=vector,
+                    metadata={"topic": "billing", "year": 2025},
+                ),
+                TextNode(
+                    id_="eligible",
+                    text="eligible",
+                    embedding=other,
+                    metadata={"topic": "account recovery", "year": 2025},
+                ),
+                TextNode(
+                    id_="string-year",
+                    text="string",
+                    embedding=vector,
+                    metadata={"topic": "account recovery", "year": "2025"},
+                ),
+            ]
+        )
+        filters = MetadataFilters(
+            filters=[
+                MetadataFilters(
+                    condition=FilterCondition.OR,
+                    filters=[
+                        MetadataFilter(key="topic", value="account recovery"),
+                        MetadataFilter(key="topic", value="support"),
+                    ],
+                ),
+                MetadataFilter(key="year", value=2025),
+            ]
+        )
+        result = store.query(
+            VectorStoreQuery(
+                query_embedding=vector, similarity_top_k=1, filters=filters
+            )
+        )
+        assert result.ids == ["eligible"]
+
+
+def test_unsupported_filter_is_rejected(resp_server: dict) -> None:
+    addr = f"skeg://{resp_server['host']}:{resp_server['port']}"
+    with SkegVectorStore.from_uri(
+        addr + "/llama-unsupported", dim=8, backend="disk"
+    ) as store:
+        query = VectorStoreQuery(
+            query_embedding=_vec(8, seed=34),
+            filters=MetadataFilters(
+                filters=[
+                    MetadataFilter(key="year", value=2025, operator=FilterOperator.GT),
+                ]
+            ),
+        )
+        with pytest.raises(ValueError, match="filter operator"):
+            store.query(query)
+
+
+def test_replacing_node_without_metadata_removes_filter_fields(
+    resp_server: dict,
+) -> None:
+    uri = f"skeg://{resp_server['host']}:{resp_server['port']}/llama-clear-filter"
+    vector = _vec(8, seed=55)
+    query = VectorStoreQuery(
+        query_embedding=vector,
+        filters=MetadataFilters(filters=[MetadataFilter(key="topic", value="billing")]),
+    )
+    with SkegVectorStore.from_uri(uri, dim=8) as store:
+        store.add(
+            [
+                TextNode(
+                    id_="one",
+                    text="old",
+                    embedding=vector,
+                    metadata={"topic": "billing"},
+                )
+            ]
+        )
+        assert store.query(query).ids == ["one"]
+        store.add([TextNode(id_="one", text="new", embedding=vector)])
+        assert store.query(query).ids == []
+        assert store.lookup_text("one") == ("new", {})
 
 
 def test_add_rejects_dim_mismatch(store: SkegVectorStore) -> None:
