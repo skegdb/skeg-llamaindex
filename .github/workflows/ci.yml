@@ -12,24 +12,35 @@ jobs:
     name: Integration (skeg server)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.88.0"
-      - name: build skeg server binaries
+      - name: the skeg 0.8.0 server, from its release
         run: |
           set -euo pipefail
-          git clone --depth=1 https://github.com/skegdb/skeg /tmp/skeg-ci-src
-          cd /tmp/skeg-ci-src
-          cargo build --release -p skeg-server --locked
-          echo "SKEG_BIN=/tmp/skeg-ci-src/target/release/skeg" >> "$GITHUB_ENV"
+          v=v0.8.0
+          archive="skeg-$v-x86_64-unknown-linux-gnu.tar.gz"
+          base="https://github.com/skegdb/skeg/releases/download/$v"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$base/$archive"
+          curl -fsSLO "$base/$archive.sha256"
+          sha256sum -c "$archive.sha256"
+          mkdir skeg && tar -xzf "$archive" -C skeg
+          bin=$(find "$RUNNER_TEMP/skeg" -type f -name skeg | head -n1)
+          "$bin" --version
+          echo "SKEG_RESP3_BIN=$bin" >> "$GITHUB_ENV"
       - name: install deps
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[test]"
-      - name: pytest integration
-        run: pytest -q
+      - name: pytest, with every live test run
+        # Without SKEG_RESP3_BIN the live tests skip and the job would pass
+        # having covered nothing.
+        run: |
+          set -o pipefail
+          pytest -q -rs | tee "$RUNNER_TEMP/pytest.log"
+          if grep -q ' skipped' "$RUNNER_TEMP/pytest.log"; then
+            echo "::error::live tests skipped"; exit 1
+          fi
