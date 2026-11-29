@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skeg-llamaindex"
-version = "0.2.0"
+version = "0.3.0"
 description = "LlamaIndex VectorStore adapter for skeg."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,10 +23,7 @@ classifiers = [
     "Topic :: Database",
 ]
 dependencies = [
-    # `skeg` is the Python client. Pinned to the same major as this
-    # adapter so a major bump on either side is a deliberate breaking
-    # change.
-    "skeg>=0.2,<0.3",
+    "skeg>=0.2,<0.4",
     # llama-index-core is imported lazily by the adapter, so `import
     # skeg_llamaindex` only fails at instantiation time if it is
     # missing.
