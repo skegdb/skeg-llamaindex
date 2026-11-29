@@ -5,14 +5,10 @@ Design
 
 - LlamaIndex identifies nodes by string `node_id`. skeg's VINDEX stores
   vectors under integer `u64` ids. The adapter maps `node_id -> u64`
-  via xxh3-64 (collision-free in practice within one index) and stores
-  the reverse mapping in the KV side as `nid:<u64 le>`. Text + metadata
-  live under `meta:<node_id>` in a tiny length-prefixed blob.
-- Because `stores_text = True`, `query()` rehydrates `TextNode` objects
-  for every hit so downstream callers do not need a separate docstore
-  round-trip. The reverse lookup of `<u64> -> node_id` and the
-  `meta:<node_id> -> blob` reads are issued through `mget` to keep the
-  hot path at two TCP round-trips total instead of `1 + 2k`.
+  via xxh3-64. The reverse mapping and the text and metadata records
+  have keys scoped to the index.
+- `query()` rehydrates `TextNode` objects from two batched KV reads.
+- Filters support equality on strings and integers, combined with AND or OR.
 
 Operational notes
 
@@ -24,14 +20,10 @@ Operational notes
   asyncio tasks; build one per worker.
 - `add()` is not atomic: each node issues `vset` then two `set` calls.
   A network failure halfway through can leave the vector present in
-  VINDEX without the KV reverse mapping, which `query()` then silently
-  skips. For bulk inserts of large corpora prefer building the index
-  offline with `skeg-cli build` and serving it read-only.
+  VINDEX without the KV reverse mapping, which `query()` skips.
 
 What this adapter does not do
 
-- Metadata filter pushdown. `VectorStoreQuery.filters` is currently
-  ignored; LlamaIndex post-filters the returned nodes itself.
 - Sparse/hybrid search. skeg's index surface is dense-only.
 - Async I/O. The adapter is synchronous; an async wrapper would need
   an async `RespClient` first.
@@ -42,6 +34,7 @@ from __future__ import annotations
 import json
 import struct
 from dataclasses import dataclass, field
+from inspect import signature
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Sequence
 from urllib.parse import urlparse
@@ -54,6 +47,7 @@ from skeg.errors import ServerError
 if TYPE_CHECKING:
     from llama_index.core.schema import BaseNode, TextNode  # noqa: F401
     from llama_index.core.vector_stores.types import (
+        MetadataFilters,
         VectorStoreQuery,
         VectorStoreQueryResult,
     )
@@ -78,12 +72,43 @@ def _node_id_to_vec_id(node_id: str) -> int:
     return xxhash.xxh3_64_intdigest(node_id.encode("utf-8"))
 
 
-def _nid_key(vec_id: int) -> bytes:
-    return NID_PREFIX + struct.pack("<Q", vec_id)
+def _filter_token(value: str | int) -> str:
+    # The prefix keeps every encoded scalar a Skeg keyword, including integers.
+    return "x" + json.dumps(value, ensure_ascii=True).encode("ascii").hex()
 
 
-def _meta_key(node_id: str) -> bytes:
-    return META_PREFIX + node_id.encode("utf-8")
+def _filter_payload(metadata: dict[str, Any]) -> bytes:
+    return " ".join(
+        f"{_filter_token(key)}={_filter_token(value)}"
+        for key, value in metadata.items()
+        if type(value) in (str, int)
+    ).encode("ascii")
+
+
+def _filter_expression(filters: MetadataFilters) -> str | None:
+    from llama_index.core.vector_stores.types import (
+        FilterCondition,
+        FilterOperator,
+        MetadataFilters,
+    )
+
+    condition = filters.condition or FilterCondition.AND
+    if condition not in (FilterCondition.AND, FilterCondition.OR):
+        raise ValueError(f"unsupported filter condition: {condition}")
+    clauses = []
+    for entry in filters.filters:
+        if isinstance(entry, MetadataFilters):
+            nested = _filter_expression(entry)
+            if nested is None:
+                raise ValueError("nested filter groups cannot be empty")
+            clauses.append(f"({nested})")
+        else:
+            if entry.operator != FilterOperator.EQ:
+                raise ValueError(f"unsupported filter operator: {entry.operator}")
+            if type(entry.value) not in (str, int):
+                raise ValueError("equality filters need a string or integer value")
+            clauses.append(f"{_filter_token(entry.key)} = {_filter_token(entry.value)}")
+    return f" {condition.value.upper()} ".join(clauses) if clauses else None
 
 
 def _serialize_blob(text: str, metadata: dict[str, Any]) -> bytes:
@@ -170,12 +195,26 @@ class SkegVectorStore:
     is_embedding_query: bool = True
 
     _owns_client: bool = field(default=False, repr=False)
+    legacy_keys: bool = field(default=False, kw_only=True)
+    _key_prefix: bytes = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.dim, int) or self.dim <= 0:
             raise ValueError(f"dim must be a positive int, got {self.dim!r}")
         if not self.index_name:
             raise ValueError("index_name must not be empty")
+        name = self.index_name.encode("utf-8")
+        self._key_prefix = (
+            b""
+            if self.legacy_keys
+            else b"skeg-llamaindex:" + name.hex().encode() + b":"
+        )
+
+    def _nid_key(self, vec_id: int) -> bytes:
+        return self._key_prefix + NID_PREFIX + struct.pack("<Q", vec_id)
+
+    def _meta_key(self, node_id: str) -> bytes:
+        return self._key_prefix + META_PREFIX + node_id.encode("utf-8")
 
     # ── Construction ─────────────────────────────────────────────────
 
@@ -186,8 +225,9 @@ class SkegVectorStore:
         *,
         dim: int,
         kind: str = DEFAULT_KIND,
-        backend: str = "flat",
+        backend: str = "disk",
         create: bool = True,
+        legacy_keys: bool = False,
     ) -> "SkegVectorStore":
         """Open a `skeg://host:port/index_name` URI and return a store.
 
@@ -206,13 +246,22 @@ class SkegVectorStore:
             raise ValueError(f"kind={kind!r} not in {sorted(_ALLOWED_KINDS)}")
         if backend not in _ALLOWED_BACKENDS:
             raise ValueError(f"backend={backend!r} not in {sorted(_ALLOWED_BACKENDS)}")
+        if legacy_keys and create:
+            raise ValueError("legacy records are read-only; open with create=False")
 
         host, port, index_name = _parse_uri(uri)
         client = RespClient.connect(host, port)
         try:
             if create:
+                create_index = client.vindex_create
+                options = (
+                    {"persistence": "ephemeral"}
+                    if backend == "flat"
+                    and "persistence" in signature(create_index).parameters
+                    else {}
+                )
                 try:
-                    client.vindex_create(index_name, dim, kind=kind, backend=backend)
+                    create_index(index_name, dim, kind=kind, backend=backend, **options)
                 except ServerError as e:
                     # The server emits "already exists" (or a close
                     # variant) when the VINDEX is present. Anything
@@ -226,7 +275,9 @@ class SkegVectorStore:
             client.close()
             raise
 
-        store = cls(client=client, index_name=index_name, dim=dim)
+        store = cls(
+            client=client, index_name=index_name, dim=dim, legacy_keys=legacy_keys
+        )
         store._owns_client = True
         return store
 
@@ -269,11 +320,12 @@ class SkegVectorStore:
         Per-node cost: one `VSET` + two `SET`. The three writes are not
         atomic; if the second or third fails mid-stream the vector is
         in VINDEX but the KV reverse mapping is absent, in which case
-        :meth:`query` skips the orphan vec_id silently. For bulk loads
-        prefer the offline build path (`skeg-cli build`).
+        :meth:`query` skips the orphan vector.
         """
         from llama_index.core.schema import MetadataMode
 
+        if self.legacy_keys:
+            raise ValueError("legacy records are read-only")
         if not nodes:
             return []
 
@@ -291,27 +343,33 @@ class SkegVectorStore:
                 )
 
             vec_id = _node_id_to_vec_id(node.node_id)
-            self.client.vset(self.index_name, vec_id, list(node.embedding))
-
-            # Reverse map + payload. MetadataMode.NONE strips metadata
-            # from the text body itself; the metadata dict is stored
-            # separately in the same blob.
             text = node.get_content(metadata_mode=MetadataMode.NONE)
-            blob = _serialize_blob(text, dict(node.metadata or {}))
-            self.client.set(_nid_key(vec_id), node.node_id.encode("utf-8"))
-            self.client.set(_meta_key(node.node_id), blob)
+            metadata = dict(node.metadata or {})
+            blob = _serialize_blob(text, metadata)
+            # A token without '=' replaces an old payload and indexes no fields.
+            payload = _filter_payload(metadata) or b"-"
+            self.client.vset(
+                self.index_name,
+                vec_id,
+                list(node.embedding),
+                payload=payload,
+            )
+            self.client.set(self._nid_key(vec_id), node.node_id.encode("utf-8"))
+            self.client.set(self._meta_key(node.node_id), blob)
             stored.append(node.node_id)
         return stored
 
     def delete(self, ref_doc_id: str, **_: Any) -> None:
         """Delete a node. The protocol calls the argument `ref_doc_id`;
         the value is the same as the `node_id` used at `add()` time."""
+        if self.legacy_keys:
+            raise ValueError("legacy records are read-only")
         vec_id = _node_id_to_vec_id(ref_doc_id)
         # Three best-effort drops. Missing entries return False which
         # we ignore: a delete of a never-added node is a no-op.
         self.client.vdel(self.index_name, vec_id)
-        self.client.delete(_nid_key(vec_id))
-        self.client.delete(_meta_key(ref_doc_id))
+        self.client.delete(self._nid_key(vec_id))
+        self.client.delete(self._meta_key(ref_doc_id))
 
     def get_nodes(self, node_ids: Sequence[str]) -> list["TextNode | None"]:
         """Rehydrate `TextNode` objects from stored text + metadata.
@@ -323,7 +381,7 @@ class SkegVectorStore:
 
         if not node_ids:
             return []
-        keys = [_meta_key(nid) for nid in node_ids]
+        keys = [self._meta_key(nid) for nid in node_ids]
         blobs = self.client.mget(keys)
         out: list[TextNode | None] = []
         for nid, blob in zip(node_ids, blobs):
@@ -348,31 +406,39 @@ class SkegVectorStore:
                 f"index dim {self.dim}"
             )
 
+        expression = None
+        if query.filters is not None:
+            if self.legacy_keys and query.filters.filters:
+                raise ValueError("filters require reindexing legacy records")
+            expression = _filter_expression(query.filters)
         k = query.similarity_top_k or 10
-        hits = self.client.vsearch(self.index_name, list(query.query_embedding), k=k)
+        hits = self.client.vsearch(
+            self.index_name,
+            list(query.query_embedding),
+            k=k,
+            filter=expression,
+        )
         if not hits:
             return VectorStoreQueryResult(ids=[], similarities=[], nodes=[])
 
         # Round-trip 1: u64 -> node_id reverse lookup, batched.
-        nid_blobs = self.client.mget([_nid_key(h.id) for h in hits])
+        nid_blobs = self.client.mget([self._nid_key(h.id) for h in hits])
 
         node_ids: list[str] = []
         similarities: list[float] = []
-        live_indices: list[int] = []
-        for idx, (hit, raw) in enumerate(zip(hits, nid_blobs)):
+        for hit, raw in zip(hits, nid_blobs):
             if raw is None:
                 # vec_id in VINDEX but no KV mapping; the row is
                 # half-deleted or never fully written. Skip.
                 continue
             node_ids.append(raw.decode("utf-8"))
             similarities.append(hit.score)
-            live_indices.append(idx)
 
         if not node_ids:
             return VectorStoreQueryResult(ids=[], similarities=[], nodes=[])
 
         # Round-trip 2: node_id -> blob lookup, also batched.
-        blobs = self.client.mget([_meta_key(nid) for nid in node_ids])
+        blobs = self.client.mget([self._meta_key(nid) for nid in node_ids])
         nodes: list[TextNode] = []
         for nid, blob in zip(node_ids, blobs):
             if blob is None:
@@ -394,7 +460,7 @@ class SkegVectorStore:
         """Return `(text, metadata)` for a stored node, or `None` if
         the node is not present. Convenience for tests and ad-hoc
         inspection; production code should use :meth:`get_nodes`."""
-        blob = self.client.get(_meta_key(node_id))
+        blob = self.client.get(self._meta_key(node_id))
         if blob is None:
             return None
         return _deserialize_blob(blob)
